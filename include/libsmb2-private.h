@@ -449,6 +449,8 @@ struct smb2_pdu {
 
         /* For encrypted PDUs */
         uint8_t seal:1;
+        /* A lost reply can leave a remote handle with no known FileId. */
+        uint8_t disconnect_on_reply_timeout:1;
         uint32_t crypt_len;
         unsigned char *crypt;
         time_t timeout;
@@ -645,6 +647,8 @@ int smb2_process_query_info_request_fixed(struct smb2_context *smb2,
                                   struct smb2_pdu *pdu);
 int smb2_process_query_info_request_variable(struct smb2_context *smb2,
                                      struct smb2_pdu *pdu);
+void smb2_set_close_file_id(struct smb2_pdu *pdu, const smb2_file_id file_id);
+
 int smb2_process_close_fixed(struct smb2_context *smb2,
                              struct smb2_pdu *pdu);
 int smb2_process_close_request_fixed(struct smb2_context *smb2,

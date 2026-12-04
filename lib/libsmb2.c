@@ -2480,6 +2480,8 @@ smb2_lseek(struct smb2_context *smb2, struct smb2fh *fh,
 }
 
 struct create_cb_data {
+        char *unlink_path;
+        uint32_t unlink_tree;
         smb2_command_cb cb;
         void *cb_data;
         uint32_t status;
@@ -2494,15 +2496,257 @@ struct create_cb_data {
         int pending;
 };
 
+struct unlink_dir_data {
+        smb2_command_cb cb;
+        void *cb_data;
+        uint32_t status;
+        uint32_t tree_id;
+        smb2_file_id file_id;
+        struct smb2_pdu *close_pdu;
+        int opened;
+        int delete_on_close;
+        /* Both compound replies must arrive before the handle is disposed. */
+        int pending;
+};
+
+static void
+unlink_dir_finish(struct smb2_context *smb2, struct unlink_dir_data *data,
+                  uint32_t status)
+{
+        if (data->status != SMB2_STATUS_SUCCESS) {
+                status = data->status;
+        }
+        if (status != SMB2_STATUS_SUCCESS) {
+                smb2_set_nterror(smb2, status, "Deleting directory link failed: %s",
+                                 nterror_to_str(status));
+        }
+        if (data->close_pdu) {
+                smb2_free_pdu(smb2, data->close_pdu);
+        }
+        data->cb(smb2, file_command_status(status), NULL, data->cb_data);
+        free(data);
+}
+
+static void
+unlink_dir_close_cb(struct smb2_context *smb2, int status,
+                    void *command_data _U_, void *private_data)
+{
+        if (status == SMB2_STATUS_PENDING) {
+                return;
+        }
+        if ((uint32_t)status == SMB2_STATUS_IO_TIMEOUT) {
+                /* Even an unsent CLOSE strands the open handle on a live session. */
+                smb2_close_context(smb2);
+        }
+        unlink_dir_finish(smb2, private_data, status);
+}
+
+static void
+unlink_dir_close(struct smb2_context *smb2, struct unlink_dir_data *data)
+{
+        struct smb2_pdu *pdu = data->close_pdu;
+
+        data->close_pdu = NULL;
+        smb2_set_close_file_id(pdu, data->file_id);
+        pdu->timeout = smb2->timeout ? time(NULL) + smb2->timeout : 0;
+        if (smb2_queue_pdu_checked(smb2, pdu) < 0) {
+                unlink_dir_finish(smb2, data, SMB2_STATUS_SHUTDOWN);
+        }
+}
+
+static void
+unlink_dir_disposition_cb(struct smb2_context *smb2, int status,
+                          void *command_data _U_, void *private_data)
+{
+        struct unlink_dir_data *data = private_data;
+
+        if (status == SMB2_STATUS_PENDING) {
+                return;
+        }
+        if ((uint32_t)status == SMB2_STATUS_SHUTDOWN) {
+                unlink_dir_finish(smb2, data, status);
+                return;
+        }
+        if (data->status == SMB2_STATUS_SUCCESS) {
+                data->status = status;
+        }
+        unlink_dir_close(smb2, data);
+}
+
+static void
+unlink_dir_request_done(struct smb2_context *smb2, struct unlink_dir_data *data,
+                        uint32_t status)
+{
+        struct smb2_file_disposition_info disposition = {1};
+        struct smb2_set_info_request req = {0};
+        struct smb2_pdu *pdu;
+
+        if (data->status == SMB2_STATUS_SUCCESS) {
+                data->status = status;
+        }
+        if (status == SMB2_STATUS_SHUTDOWN) {
+                data->opened = 0;
+        }
+        if (--data->pending != 0) {
+                return;
+        }
+        if (!data->opened || data->status == SMB2_STATUS_SHUTDOWN) {
+                unlink_dir_finish(smb2, data, SMB2_STATUS_SHUTDOWN);
+                return;
+        }
+        if (!data->delete_on_close || data->status != SMB2_STATUS_SUCCESS) {
+                unlink_dir_close(smb2, data);
+                return;
+        }
+
+        /* Mark the original handle before closing it, even if another client
+         * renamed the object or reused the original path. */
+        req.info_type = SMB2_0_INFO_FILE;
+        req.file_info_class = SMB2_FILE_DISPOSITION_INFORMATION;
+        req.input_data = &disposition;
+        req.buffer_length = 1;
+        req.buffer_offset = SMB2_HEADER_SIZE + 32;
+        memcpy(req.file_id, data->file_id, SMB2_FD_SIZE);
+        pdu = smb2_cmd_set_info_async(smb2, &req, unlink_dir_disposition_cb, data);
+        if (pdu == NULL) {
+                unlink_dir_disposition_cb(smb2, SMB2_STATUS_NO_MEMORY, NULL, data);
+                return;
+        }
+        smb2_set_tree_id_for_pdu(smb2, pdu, data->tree_id);
+        if (smb2_queue_pdu_checked(smb2, pdu) < 0) {
+                unlink_dir_finish(smb2, data, SMB2_STATUS_SHUTDOWN);
+        }
+}
+
+static void
+unlink_dir_open_cb(struct smb2_context *smb2, int status,
+                   void *command_data, void *private_data)
+{
+        struct unlink_dir_data *data = private_data;
+        struct smb2_create_reply *rep = command_data;
+
+        if (status == SMB2_STATUS_PENDING) {
+                return;
+        }
+        if (status == SMB2_STATUS_SUCCESS) {
+                memcpy(data->file_id, rep->file_id, SMB2_FD_SIZE);
+                data->opened = 1;
+        }
+        unlink_dir_request_done(smb2, data, status);
+}
+
+static void
+unlink_dir_tag_cb(struct smb2_context *smb2, int status,
+                  void *command_data, void *private_data)
+{
+        struct unlink_dir_data *data = private_data;
+        struct smb2_query_info_reply *rep = command_data;
+        struct smb2_file_attribute_tag_info *tag;
+        struct smb2_stat_64 st;
+
+        if (status == SMB2_STATUS_PENDING) {
+                return;
+        }
+        if (status == SMB2_STATUS_SUCCESS) {
+                tag = rep ? rep->output_buffer : NULL;
+                if (tag == NULL) {
+                        status = SMB2_STATUS_DATA_ERROR;
+                } else {
+                        smb2_set_stat_type(&st, tag->file_attributes, tag->reparse_tag);
+                        if (st.smb2_type == SMB2_TYPE_LINK && tag->reparse_tag != 0) {
+                                data->delete_on_close = 1;
+                        } else {
+                                status = SMB2_STATUS_FILE_IS_A_DIRECTORY;
+                        }
+                        smb2_free_data(smb2, tag);
+                }
+        } else if (status == SMB2_STATUS_NOT_SUPPORTED ||
+                   status == SMB2_STATUS_INVALID_INFO_CLASS ||
+                   status == SMB2_STATUS_NOT_IMPLEMENTED) {
+                status = SMB2_STATUS_FILE_IS_A_DIRECTORY;
+        }
+        unlink_dir_request_done(smb2, data, status);
+}
+
+static int
+unlink_dir_link_async(struct smb2_context *smb2, const char *path,
+                      uint32_t tree_id, smb2_command_cb cb, void *cb_data)
+{
+        struct unlink_dir_data *data;
+        struct smb2_create_request cr_req = {0};
+        struct smb2_close_request cl_req = {0};
+        struct smb2_query_info_request qi_req = {0};
+        struct smb2_pdu *pdu, *query;
+
+        data = calloc(1, sizeof(*data));
+        if (data == NULL) {
+                return -ENOMEM;
+        }
+        data->cb = cb;
+        data->cb_data = cb_data;
+        data->tree_id = tree_id;
+        data->pending = 2;
+
+        cr_req.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION;
+        cr_req.desired_access = SMB2_DELETE | SMB2_FILE_READ_ATTRIBUTES;
+        /* Keep the tag stable until the disposition request completes. */
+        cr_req.share_access = SMB2_FILE_SHARE_READ;
+        cr_req.create_disposition = SMB2_FILE_OPEN;
+        cr_req.create_options = SMB2_FILE_DIRECTORY_FILE | SMB2_FILE_OPEN_REPARSE_POINT;
+        cr_req.name = path;
+        pdu = smb2_cmd_create_async(smb2, &cr_req, unlink_dir_open_cb, data);
+        if (pdu == NULL) {
+                free(data);
+                return -ENOMEM;
+        }
+        /* Once sent, losing this reply also loses the FileId needed to close. */
+        pdu->disconnect_on_reply_timeout = 1;
+        qi_req.info_type = SMB2_0_INFO_FILE;
+        qi_req.file_info_class = SMB2_FILE_ATTRIBUTE_TAG_INFORMATION;
+        qi_req.output_buffer_length = 8;
+        memcpy(qi_req.file_id, compound_file_id, SMB2_FD_SIZE);
+        query = smb2_cmd_query_info_async(smb2, &qi_req, unlink_dir_tag_cb, data);
+        if (query == NULL) {
+                smb2_free_pdu(smb2, pdu);
+                free(data);
+                return -ENOMEM;
+        }
+        smb2_set_tree_id_for_pdu(smb2, pdu, tree_id);
+        smb2_set_tree_id_for_pdu(smb2, query, tree_id);
+        smb2_add_compound_pdu(smb2, pdu, query);
+        /* Reserve CLOSE before CREATE can acquire a remote handle. */
+        data->close_pdu = smb2_cmd_close_async(smb2, &cl_req, unlink_dir_close_cb, data);
+        if (!data->close_pdu) {
+                smb2_free_pdu(smb2, pdu);
+                free(data);
+                return -ENOMEM;
+        }
+        smb2_set_tree_id_for_pdu(smb2, data->close_pdu, data->tree_id);
+        if (smb2_queue_pdu_checked(smb2, pdu) < 0) {
+                smb2_free_pdu(smb2, data->close_pdu);
+                free(data);
+                return -EIO;
+        }
+        return 0;
+}
+
 static void
 create_complete(struct smb2_context *smb2, struct create_cb_data *create_data)
 {
-        int status = 0;
+        int status = file_command_status(create_data->status);
 
-        if (create_data->status != SMB2_STATUS_SUCCESS) {
-                status = -nterror_to_errno(create_data->status);
+        if (create_data->status == SMB2_STATUS_FILE_IS_A_DIRECTORY &&
+            create_data->unlink_path) {
+                status = unlink_dir_link_async(smb2, create_data->unlink_path,
+                                               create_data->unlink_tree,
+                                               create_data->cb, create_data->cb_data);
+                if (status == 0) {
+                        free(create_data->unlink_path);
+                        free(create_data);
+                        return;
+                }
         }
-
+        free(create_data->unlink_path);
         create_data->cb(smb2, status, NULL, create_data->cb_data);
         free(create_data);
 }
@@ -2521,6 +2765,9 @@ create_cb_2(struct smb2_context *smb2, int status,
 {
         struct create_cb_data *create_data = private_data;
 
+        if (status == SMB2_STATUS_PENDING) {
+                return;
+        }
         if (create_data->status == SMB2_STATUS_SUCCESS) {
                 create_data->status = status;
         }
@@ -2533,7 +2780,12 @@ create_cb_1(struct smb2_context *smb2, int status,
 {
         struct create_cb_data *create_data = private_data;
 
-        if (status != SMB2_STATUS_SUCCESS) {
+        if (status == SMB2_STATUS_PENDING) {
+                return;
+        }
+        if (status != SMB2_STATUS_SUCCESS &&
+            !((uint32_t)status == SMB2_STATUS_FILE_IS_A_DIRECTORY &&
+              create_data->unlink_path)) {
                 smb2_set_nterror(smb2, status, "Create failed with status %s.",
                                  nterror_to_str(status));
         }
@@ -2579,14 +2831,13 @@ smb2_unlink_internal(struct smb2_context *smb2, const char *path,
         cr_req.share_access = SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE |
                 SMB2_FILE_SHARE_DELETE;
         cr_req.create_disposition = SMB2_FILE_OPEN;
-        /*
-         * Open the reparse point itself rather than following it, so that
-         * unlink() removes a symlink instead of what it points at, the
-         * way posix unlink() does. This is ignored for files that are not
-         * reparse points.
-         */
+        /* Ordinary files and rmdir finish in a single round trip. A directory
+         * rejected by unlink is reopened without DELETE_ON_CLOSE and its
+         * reparse tag is checked on the handle before it can be deleted. */
         cr_req.create_options = SMB2_FILE_DELETE_ON_CLOSE |
-                SMB2_FILE_OPEN_REPARSE_POINT;
+                SMB2_FILE_OPEN_REPARSE_POINT |
+                (is_dir ? SMB2_FILE_DIRECTORY_FILE
+                        : SMB2_FILE_NON_DIRECTORY_FILE);
         cr_req.name = path;
 
         pdu = smb2_cmd_create_async(smb2, &cr_req, create_cb_1, create_data);
@@ -2609,9 +2860,18 @@ smb2_unlink_internal(struct smb2_context *smb2, const char *path,
         }
         smb2_add_compound_pdu(smb2, pdu, next_pdu);
 
+        if (!is_dir) {
+                create_data->unlink_tree = pdu->header.sync.tree_id;
+                create_data->unlink_path = strdup(path ? path : "");
+                if (create_data->unlink_path == NULL) {
+                        smb2_free_pdu(smb2, pdu);
+                        free(create_data);
+                        return -ENOMEM;
+                }
+        }
         create_data->pending = 2;
-        smb2_queue_pdu(smb2, pdu);
-        if (smb2->queue_rejected) {
+        if (smb2_queue_pdu_checked(smb2, pdu) < 0) {
+                free(create_data->unlink_path);
                 free(create_data);
                 return -EIO;
         }
