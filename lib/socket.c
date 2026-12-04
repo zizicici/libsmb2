@@ -290,10 +290,9 @@ smb2_write_to_socket(struct smb2_context *smb2)
                 size_t num_done = pdu->out.num_done;
                 int i, niov = 1;
                 ssize_t count;
-                uint32_t spl = 0, tmp_spl, credit_charge;
+                uint32_t spl = 0, tmp_spl;
 
-                credit_charge = smb2_get_credit_charge(smb2, pdu);
-                if (credit_charge > (uint32_t)smb2->credits) {
+                if (smb2_get_credit_charge(smb2, pdu) > smb2->credits) {
                         return 0;
                 }
 

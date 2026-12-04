@@ -4,9 +4,12 @@
 #endif
 #undef NDEBUG
 #include <assert.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <time.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "../lib/compat.h"
 #include "smb2.h"
@@ -30,6 +33,7 @@ static void check_length(enum smb2_command command, uint32_t limit,
         uint8_t *buf = calloc(requested ? requested : 1, 1);
         uint32_t length;
         int rc;
+        int sockets[2];
 
         assert(smb2 && buf);
         assert(!smb2_connect_tree_id(smb2, 1));
@@ -40,6 +44,12 @@ static void check_length(enum smb2_command command, uint32_t limit,
         smb2->dialect = SMB2_VERSION_0311;
         smb2->supports_multi_credit = 1;
         smb2->credits = credits;
+        if (credits < 0) {
+                /* A writable socket must still leave both requests queued. */
+                assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
+                assert(!fcntl(sockets[0], F_SETFL, O_NONBLOCK));
+                smb2->fd = sockets[0];
+        }
         if (command == SMB2_READ) {
                 rc = smb2_pread_async(smb2, fh, buf, requested, 0, done, NULL);
         } else {
@@ -54,6 +64,9 @@ static void check_length(enum smb2_command command, uint32_t limit,
         assert(length == expected);
 
         smb2_destroy_context(smb2);
+        if (credits < 0) {
+                close(sockets[1]);
+        }
         free(buf);
 }
 
@@ -66,6 +79,8 @@ int main(void)
                 check_length(commands[i], 0, 2, 4096, 4096);
                 check_length(commands[i], 1024, 2, 4096, 1024);
                 check_length(commands[i], 0, 0, 131072, 65536);
+                check_length(commands[i], 0, -1, 64, 64);
+                check_length(commands[i], 0, -1, 131072, 65536);
         }
         return 0;
 }
