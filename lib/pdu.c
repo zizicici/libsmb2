@@ -1331,6 +1331,9 @@ void smb2_timeout_pdus(struct smb2_context *smb2)
                 next = pdu->next;
                 if (pdu->timeout && pdu->timeout < t) {
                         SMB2_LIST_REMOVE(&smb2->waitqueue, pdu);
+                        if (pdu->disconnect_on_reply_timeout) {
+                                smb2_close_context(smb2);
+                        }
                         if (pdu->cb) {
                                 pdu->cb(smb2, SMB2_STATUS_IO_TIMEOUT, NULL,
                                         pdu->cb_data);
