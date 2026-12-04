@@ -2001,6 +2001,19 @@ smb2_open_async(struct smb2_context *smb2, const char *path, int flags,
         return pdu ? 0 : -1;
 }
 
+/* File metadata operations require a successful reply, including at EOF. */
+static int
+file_command_status(uint32_t status)
+{
+        int err;
+
+        if (status == SMB2_STATUS_SUCCESS) {
+                return 0;
+        }
+        err = nterror_to_errno(status);
+        return err ? -err : -EIO;
+}
+
 static void
 close_cb(struct smb2_context *smb2, int status,
          void *command_data, void *private_data)
@@ -2013,7 +2026,7 @@ close_cb(struct smb2_context *smb2, int status,
         if (status != SMB2_STATUS_SUCCESS) {
                 smb2_set_nterror(smb2, status, "Close failed with (0x%08x) %s",
                                status, nterror_to_str(status));
-                fh->cb(smb2, -nterror_to_errno(status), NULL, fh->cb_data);
+                fh->cb(smb2, file_command_status(status), NULL, fh->cb_data);
                 free_smb2fh(smb2, fh);
                 return;
         }
@@ -2069,10 +2082,13 @@ fsync_cb(struct smb2_context *smb2, int status,
 {
         struct fsync_data *fsd = private_data;
 
+        if (status == SMB2_STATUS_PENDING) {
+                return;
+        }
         if (status != SMB2_STATUS_SUCCESS) {
                 smb2_set_nterror(smb2, status, "Flush failed with (0x%08x) %s",
                                status, nterror_to_str(status));
-                fsd->cb(smb2, -nterror_to_errno(status), NULL, fsd->cb_data);
+                fsd->cb(smb2, file_command_status(status), NULL, fsd->cb_data);
                 free(fsd);
                 return;
         }
@@ -3486,11 +3502,14 @@ ftrunc_cb_1(struct smb2_context *smb2, int status,
 {
         struct create_cb_data *cb_data = private_data;
 
+        if (status == SMB2_STATUS_PENDING) {
+                return;
+        }
         if (status != SMB2_STATUS_SUCCESS) {
                 smb2_set_nterror(smb2, status, "Truncate failed with "
                                  "(0x%08x) %s", status, nterror_to_str(status));
         }
-        cb_data->cb(smb2, -nterror_to_errno(status),
+        cb_data->cb(smb2, file_command_status(status),
                     NULL, cb_data->cb_data);
         free(cb_data);
 }

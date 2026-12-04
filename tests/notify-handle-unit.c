@@ -59,6 +59,25 @@ static void expect_io_error(struct smb2_context *smb2, int status, void *reply, 
         (*calls)++;
 }
 
+static void nonread_eof(struct smb2_context *smb2, int peer)
+{
+        smb2_file_id id = {0};
+        struct smb2fh *fh;
+        int calls = 0;
+
+        assert(!smb2_select_tree_id(smb2, 1));
+        fh = smb2_fh_from_file_id(smb2, &id);
+        assert(fh && !smb2_fsync_async(smb2, fh, expect_io_error, &calls));
+        reply(smb2, peer, SMB2_FLUSH, SMB2_STATUS_END_OF_FILE, SMB2_ERROR_REPLY_SIZE);
+        assert(calls == 1);
+        assert(!smb2_ftruncate_async(smb2, fh, 10, expect_io_error, &calls));
+        reply(smb2, peer, SMB2_SET_INFO, SMB2_STATUS_END_OF_FILE, SMB2_ERROR_REPLY_SIZE);
+        assert(calls == 2);
+        assert(!smb2_close_async(smb2, fh, expect_io_error, &calls));
+        reply(smb2, peer, SMB2_CLOSE, SMB2_STATUS_END_OF_FILE, SMB2_ERROR_REPLY_SIZE);
+        assert(calls == 3);
+}
+
 static void notify_done(struct smb2_context *smb2, int status, void *changes, void *data)
 {
         int *calls = data;
@@ -173,6 +192,7 @@ int main(void)
         handle_io_across_tree_switch();
         watch_across_tree_switch(smb2, sockets[1]);
         watch_path(smb2, sockets[1]);
+        nonread_eof(smb2, sockets[1]);
         smb2_destroy_context(smb2);
         close(sockets[1]);
         return 0;
