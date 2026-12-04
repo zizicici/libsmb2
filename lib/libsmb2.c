@@ -2206,7 +2206,7 @@ smb2_pread_async(struct smb2_context *smb2, struct smb2fh *fh,
                         }
                         needed_credits = (count - 1) / 65536 + 1;
                         /* Queue up to one credit of data until credits arrive. */
-                        if (smb2->credits == 0) {
+                        if (smb2->credits <= 0) {
                                 if (count > 65536) {
                                         count = 65536;
                                 }
@@ -2359,7 +2359,7 @@ smb2_pwrite_async(struct smb2_context *smb2, struct smb2fh *fh,
                                 count =  (MAX_CREDITS - 16) * 65536;
                         }
                         needed_credits = (count - 1) / 65536 + 1;
-                        if (smb2->credits == 0) {
+                        if (smb2->credits <= 0) {
                                 if (count > 65536) {
                                         count = 65536;
                                 }
